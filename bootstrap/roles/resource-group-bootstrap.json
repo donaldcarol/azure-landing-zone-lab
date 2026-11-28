@@ -1,0 +1,17 @@
+{
+  "Name": "ALZ Lab Resource Group Bootstrap",
+  "IsCustom": true,
+  "Description": "Temporary permissions to create the lab resource group.",
+  "Actions": [
+    "Microsoft.Resources/subscriptions/read",
+    "Microsoft.Resources/subscriptions/providers/read",
+    "Microsoft.Resources/subscriptions/resourceGroups/read",
+    "Microsoft.Resources/subscriptions/resourceGroups/write"
+  ],
+  "NotActions": [],
+  "DataActions": [],
+  "NotDataActions": [],
+  "AssignableScopes": [
+    "/subscriptions/b7ce91a3-5078-4af1-93ad-6c9d2218a4b1"
+  ]
+}
