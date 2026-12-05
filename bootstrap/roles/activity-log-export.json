@@ -1,0 +1,18 @@
+{
+  "Name": "ALZ Activity Log Export Operator",
+  "IsCustom": true,
+  "Description": "Manage diagnostic settings for the landing zone lab.",
+  "Actions": [
+    "Microsoft.Resources/subscriptions/read",
+    "Microsoft.Insights/diagnosticSettings/read",
+    "Microsoft.Insights/diagnosticSettings/write",
+    "Microsoft.Insights/diagnosticSettings/delete",
+    "Microsoft.Insights/diagnosticSettingsCategories/read"
+  ],
+  "NotActions": [],
+  "DataActions": [],
+  "NotDataActions": [],
+  "AssignableScopes": [
+    "/subscriptions/b7ce91a3-5078-4af1-93ad-6c9d2218a4b1"
+  ]
+}
