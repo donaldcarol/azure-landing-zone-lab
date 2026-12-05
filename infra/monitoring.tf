@@ -25,3 +25,18 @@ resource "azurerm_monitor_diagnostic_setting" "activity_log" {
     category = "Policy"
   }
 }
+
+resource "azurerm_monitor_action_group" "platform" {
+  name                = "ag-alz-platform-lab"
+  resource_group_name = azurerm_resource_group.platform.name
+  location            = "global"
+  short_name          = "alz-lab"
+
+  email_receiver {
+    name                    = "lab-owner"
+    email_address           = var.alert_email_address
+    use_common_alert_schema = true
+  }
+
+  tags = azurerm_resource_group.platform.tags
+}
