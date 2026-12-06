@@ -3,3 +3,10 @@ variable "alert_email_address" {
   type        = string
   sensitive   = true
 }
+
+
+variable "vm_admin_ssh_public_key" {
+  description = "Public SSH key for the monitoring lab VM administrator."
+  type        = string
+}
+

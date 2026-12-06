@@ -23,6 +23,7 @@ env:
   ARM_USE_CLI: "false"
   TF_IN_AUTOMATION: "true"
   TF_VAR_alert_email_address: ${{ vars.ALERT_EMAIL }}
+  TF_VAR_vm_admin_ssh_public_key: ${{ vars.VM_ADMIN_SSH_PUBLIC_KEY }}
 
 jobs:
   plan:
