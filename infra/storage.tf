@@ -34,3 +34,9 @@ resource "azurerm_monitor_diagnostic_setting" "workload_blob" {
     category = "StorageDelete"
   }
 }
+
+resource "azurerm_storage_container" "monitoring_demo" {
+  name                  = "monitoring-demo"
+  storage_account_id    = azurerm_storage_account.workload.id
+  container_access_type = "private"
+}
