@@ -1,1 +1,337 @@
-# azure-landing-zone-lab
+# Azure Landing Zone Lab
+
+A hands-on Azure infrastructure and monitoring lab built with Terraform and GitHub Actions. The project combines federated identity, scoped deployment permissions, network segmentation, Azure Policy, and practical monitoring across five log sources.
+
+This is a single-subscription learning environment. It demonstrates landing zone building blocks; management group hierarchy, subscription vending, hub-and-spoke connectivity, and production availability are outside the current implementation.
+
+## Architecture
+
+```mermaid
+flowchart TD
+    GH[GitHub Actions] -->|OIDC: plan identity| PLAN[Terraform plan]
+    PLAN --> ART[Saved plan artifact]
+    ART --> REVIEW[GitHub environment: lab / reviewer approval]
+    REVIEW -->|OIDC: apply identity| APPLY[Terraform apply]
+    PLAN --> STATE[Azure Blob remote state]
+    APPLY --> STATE
+    APPLY --> RG[Platform resource group / West Europe]
+    RG --> NET[VNet / app and data subnets / NSGs]
+    RG --> POLICY[Allowed locations policy assignment]
+    RG --> VM[Ubuntu VM / managed identity / AMA]
+    RG --> BLOB[Workload Blob Storage]
+    VM -->|Syslog selected by DCR| LAW[Log Analytics workspace]
+    BLOB -->|Blob diagnostic setting| LAW
+    SUB[Subscription Activity Log] -->|Administrative and Policy| LAW
+    ENTRA[Entra ID audit events] -->|Tenant diagnostic setting / manual setup| LAW
+    APP[Local Flask application] -->|Microsoft OpenTelemetry| AI[Application Insights]
+    AI --> LAW
+    LAW --> ALERT[Policy deny log alert]
+    ALERT --> AG[Action group / email]
+```
+
+The public IP attached to the VM provides explicit outbound connectivity. The app subnet NSG blocks inbound connections, including SSH. Administration uses Azure Run Command. The Flask application currently runs on the developer's computer, independently of the Azure VM.
+
+## Implemented components
+
+| Area | Implementation |
+|---|---|
+| Deployment | Manual GitHub Actions workflow with separate plan and apply jobs |
+| Authentication | GitHub OIDC federation; no Azure client secret in the workflow |
+| Approval | Apply job uses the protected GitHub environment `lab` |
+| State | Azure Blob backend with Entra authentication and state locking |
+| Networking | `10.80.0.0/16` VNet, app and data subnets, subnet NSGs |
+| Governance | Resource-group-scoped policy requiring West Europe for applicable resources |
+| Storage | Standard LRS workload account, private container, Shared Key disabled |
+| VM | Ubuntu 24.04, Standard B2s, 32 GB Standard SSD, system-assigned identity |
+| OS collection | Azure Monitor Agent, Syslog DCR, and VM association |
+| Application collection | Local Flask application instrumented with Microsoft OpenTelemetry |
+| Alerting | Policy-denial query alert connected to an email action group |
+| Identity audit | Entra `AuditLogs` export configured separately in the portal |
+
+Private subnets have default outbound access disabled. The data subnet permits inbound PostgreSQL traffic on TCP 5432 from the app subnet, then denies other inbound traffic. The app subnet denies all inbound traffic. NSGs are stateful; these inbound rules do not block response traffic for permitted outbound connections.
+
+## Repository layout
+
+```text
+.github/workflows/
+  azure-oidc-check.yml         # OIDC, subscription, and state storage access checks
+  terraform-plan.yml           # Saved plan, approval, and apply
+bootstrap/roles/
+  resource-group-bootstrap.json
+  activity-log-export.json
+infra/
+  backend.tf                   # Existing remote state storage
+  versions.tf                  # Terraform and provider requirements
+  providers.tf
+  variables.tf                 # Alert email and VM public SSH key
+  main.tf                      # Platform resource group and tags
+  network.tf                   # VNet and subnets
+  security.tf                  # NSGs and subnet associations
+  policy.tf                    # Allowed locations assignment
+  storage.tf                   # Workload storage, container, Blob diagnostics
+  monitoring.tf                # Workspace, Activity Log export, action group
+  alerts.tf                    # Policy deny alert
+  monitoring-vm.tf             # Public IP, NIC, and Linux VM
+  monitoring-syslog.tf         # AMA, DCR, and association
+  application-insights.tf      # Workspace-based Application Insights
+apps/monitoring-demo/
+  app.py                       # Local Flask application: success and error routes
+```
+
+## Prerequisites and bootstrap
+
+- Azure subscription and permission to prepare the required resources and RBAC assignments.
+- Terraform 1.17.2 for the current workflow; configuration permits `>= 1.17.2, < 2.0.0`.
+- AzureRM provider pinned to `5.15.0` in the configuration and dependency lock file.
+- Azure CLI for local authentication and troubleshooting.
+- Python 3.10+ for the application exercise; the lab was exercised with Python 3.14.10.
+- Two Entra app registrations/service principals for GitHub federation: plan and apply.
+- An existing Azure Storage backend, prepared before Terraform initialization.
+
+The existing backend uses account `stalztfstatedc01`, container `tfstate`, and blob key `landing-zone-lab.tfstate`. These bootstrap resources are separate from the workload resources in `infra/`. The workload account is `stalzworkloaddc01`, with container `monitoring-demo`.
+
+When adapting the repository, replace the globally unique storage account names, backend configuration, subscription scopes in bootstrap role definitions, and identity configuration. The provider disables automatic resource provider registration; an authorized subscription administrator must register any missing providers.
+
+### Identity and access model
+
+The lab uses the following separately configured assignments:
+
+| Identity | Role | Scope |
+|---|---|---|
+| Plan identity | Reader | Subscription |
+| Plan and apply identities | Storage Blob Data Contributor | Terraform state container |
+| Apply identity | Contributor | Platform resource group |
+| Apply identity | Resource Policy Contributor | Platform resource group |
+| Apply identity | Custom Activity Log Export Operator | Subscription |
+| Interactive user | Storage Blob Data Contributor | Workload demo container, for Blob exercises |
+
+The plan identity needs state write permissions for locking. Azure resource ownership does not automatically grant Blob data access through Entra ID.
+
+The resource group bootstrap custom role was used temporarily to create the platform resource group. Its assignment was removed after resource-group-scoped permissions were established. The Activity Log Export Operator role manages diagnostic settings at its assigned subscription scope and descendants; its permissions are not limited to one named setting.
+
+Configure the plan identity's federated credential for the repository's `main` branch and the apply identity's credential for the GitHub environment `lab`. Use the exact subject emitted for the repository, including immutable owner/repository IDs where applicable. Issuer: `https://token.actions.githubusercontent.com`; audience: `api://AzureADTokenExchange`.
+
+### GitHub configuration
+
+Repository variables:
+
+| Variable | Purpose |
+|---|---|
+| `AZURE_CLIENT_ID` | Plan identity client ID |
+| `AZURE_TENANT_ID` | Entra tenant ID |
+| `AZURE_SUBSCRIPTION_ID` | Target subscription ID |
+| `ALERT_EMAIL` | Notification email address |
+| `VM_ADMIN_SSH_PUBLIC_KEY` | Administrator public SSH key; keep the private key local |
+
+Create environment `lab` with variable `AZURE_APPLY_CLIENT_ID` for the apply identity. Configure a required reviewer and restrict deployment branches to `main`. In the solo lab, self-review is allowed and administrator bypass is disabled. Save and verify the reviewer setting: merely naming an environment does not enforce approval.
+
+The workflow maps the email and public key to `TF_VAR_alert_email_address` and `TF_VAR_vm_admin_ssh_public_key`. Terraform uses OIDC environment variables directly; the separate OIDC check workflow also demonstrates `azure/login`.
+
+## Deployment workflow
+
+1. Make changes, then run `terraform -chdir=infra fmt` and `terraform -chdir=infra validate` locally after initialization.
+2. Commit and push the intended files.
+3. Open **Actions > Terraform plan and apply > Run workflow** on `main`.
+4. Review the plan before approving deployment in environment `lab`.
+5. The apply job downloads and applies the saved binary plan from the same run.
+
+The plan job checks formatting, initializes the backend, validates the configuration, and generates `tfplan`. The artifact is retained for one day. The apply job initializes the same backend and applies that saved plan. A concurrency group serializes this workflow; backend locking also coordinates access to the state. Saved plans may contain sensitive values and should be treated as sensitive artifacts.
+
+The workflow uses pinned action commit SHAs and `terraform init -lockfile=readonly`. Keep `infra/.terraform.lock.hcl` committed. If adding provider checksums for both local Windows and the Linux runner, run from `infra/` and commit the updated lock file:
+
+```powershell
+terraform providers lock -platform=windows_amd64 -platform=linux_amd64
+```
+
+For local planning, sign in with Azure CLI, select the intended subscription, and supply both Terraform input variables. The GitHub variables are not automatically available in a local terminal.
+
+## Monitoring: five practical log sources
+
+| Source | Collection mechanism | Workspace table | Verified exercise |
+|---|---|---|---|
+| Subscription management operations | Subscription diagnostic setting | `AzureActivity` | Policy denied an East US NSG deployment |
+| Blob data operations | Diagnostic setting on `/blobServices/default` | `StorageBlobLogs` | Upload, download, and delete |
+| Linux guest OS | AMA + DCR + association | `Syslog` | Warning collected; Info filtered out |
+| Application | Microsoft OpenTelemetry + Application Insights | `AppRequests`, `AppExceptions` | HTTP 200, HTTP 500, and correlated exception |
+| Entra tenant audit | Tenant diagnostic setting, configured manually | `AuditLogs` | Test group created and deleted |
+
+Subscription Activity Log export includes Administrative and Policy events across the subscription. Filtering by resource group in KQL limits query results, not ingestion. Entra export is tenant-wide. An existing export named `diagnostic new` to an older monitoring workspace was preserved.
+
+Log delivery is asynchronous. Generate test events after enabling collection and allow time for ingestion. If data is missing, verify the source event, collection configuration, destination workspace, time range, and filters. An alert rule is separate from collecting logs.
+
+### 1. Activity Log and Azure Policy
+
+The lab policy assignment is scoped to `rg-alz-platform-lab`. The built-in policy applies its own resource-type exclusions, including global resources.
+
+This deliberate test is expected to fail with `RequestDisallowedByPolicy`:
+
+```powershell
+az network nsg create --resource-group rg-alz-platform-lab --name nsg-policy-test-eastus --location eastus
+```
+
+```kusto
+AzureActivity
+| where TimeGenerated > ago(24h)
+| where ResourceGroup =~ "rg-alz-platform-lab"
+| where CategoryValue =~ "Policy"
+| where OperationNameValue =~ "Microsoft.Authorization/policies/deny/action"
+| project TimeGenerated, OperationNameValue, ActivityStatusValue, Properties_d
+| order by TimeGenerated desc
+```
+
+The scheduled query alert checks every five minutes over a fifteen-minute window. Any matching event triggers a severity 2 alert through the action group. Email delivery was tested both with an action group sample and an actual policy-denial alert. The rule is stateful; every new event does not necessarily produce a new email while the alert remains fired.
+
+### 2. Blob resource logs
+
+Upload `monitoring-test.txt` into `monitoring-demo`, download it, and delete it. Use Entra authentication with Storage Blob Data Contributor on the container. Diagnostic setting `diag-alz-workload-blob` exports StorageRead, StorageWrite, and StorageDelete into the resource-specific table.
+
+```kusto
+StorageBlobLogs
+| where TimeGenerated > ago(2h)
+| where AccountName == "stalzworkloaddc01"
+| where Uri contains "monitoring-test.txt"
+| where OperationName in ("PutBlob", "GetBlob", "DeleteBlob")
+| project TimeGenerated, OperationName, StatusCode, StatusText, AuthenticationType
+| order by TimeGenerated desc
+```
+
+The exercise observed `PutBlob` / 201, `GetBlob` / 200, and `DeleteBlob` / 202 with OAuth authentication. Browser preflight requests are separate events; `AnonymousPreflight` does not mean that anonymous access to the file is allowed.
+
+### 3. Linux Syslog
+
+The DCR collects the `user` facility at Warning, Error, Critical, Alert, and Emergency levels. It does not collect Info or Debug messages. In **VM > Run command > RunShellScript**, execute:
+
+```bash
+set -e
+systemctl is-active azuremonitoragent
+systemctl is-active rsyslog
+logger -p user.info -t alz-lab "ALZ filter test: INFO should stay local"
+logger -p user.warning -t alz-lab "ALZ filter test: WARNING should reach Azure"
+journalctl -t alz-lab --since "5 minutes ago" --no-pager
+```
+
+Both messages should appear locally; only Warning should arrive through this DCR:
+
+```kusto
+Syslog
+| where TimeGenerated > ago(1h)
+| where SyslogMessage contains "ALZ filter test"
+| project TimeGenerated, Computer, Facility, SeverityLevel, ProcessName, SyslogMessage
+| order by TimeGenerated desc
+```
+
+AMA collects guest OS data according to a DCR. Azure platform metrics such as VM CPU are also available without AMA. Guest memory and additional OS data require suitable collection configuration; this lab DCR currently configures Syslog only.
+
+### 4. Local application telemetry
+
+From the repository root, prepare an isolated environment:
+
+```powershell
+python -m venv apps/monitoring-demo/.venv
+.\apps\monitoring-demo\.venv\Scripts\python.exe -m pip install Flask microsoft-opentelemetry
+```
+
+Copy the Connection String from **appi-alz-demo-lab > Overview**, then set these variables and start the application in the same terminal:
+
+```powershell
+$env:APPLICATIONINSIGHTS_CONNECTION_STRING = "PASTE_CONNECTION_STRING_HERE"
+$env:OTEL_SERVICE_NAME = "alz-monitoring-demo"
+.\apps\monitoring-demo\.venv\Scripts\python.exe apps/monitoring-demo/app.py
+```
+
+Keep the connection string outside source code. The app binds to `127.0.0.1:5000` with debug and the reloader disabled. Live Metrics and performance counters are disabled in this exercise.
+
+- Open `http://localhost:5000/`: HTTP 200 with a greeting.
+- Open `http://localhost:5000/error`: intentional HTTP 500 caused by `RuntimeError`.
+- A browser request for `/favicon.ico` can return 404 because that route is not implemented.
+- Stop the local app with Ctrl+C when finished.
+
+Run the following query from the **Log Analytics workspace** to correlate a failed request and its exception:
+
+```kusto
+AppRequests
+| where TimeGenerated > ago(1h)
+| where AppRoleName == "alz-monitoring-demo"
+| where ResultCode == "500"
+| join kind=inner (
+    AppExceptions
+    | where TimeGenerated > ago(1h)
+    | where AppRoleName == "alz-monitoring-demo"
+) on OperationId
+| project TimeGenerated, Request = Name, ResultCode, ExceptionType, OuterMessage, OperationId
+```
+
+The shared `OperationId` links the request to its cause. Workspace table names are used here; the Application Insights query scope can expose aliases such as `requests` and `exceptions`.
+
+### 5. Entra audit logs
+
+This integration was created manually under **Entra ID > Monitoring & health > Diagnostic settings**:
+
+- Setting: `diag-alz-entra-audit-lab`.
+- Category: AuditLogs only.
+- Destination: `law-alz-platform-lab`.
+
+Configuring the export requires an appropriate Entra role, at least Security Administrator. Subscription Owner does not automatically grant tenant administration rights. These tenant permissions are separate from the Terraform workflow identities' Azure RBAC permissions.
+
+The test created and deleted an empty Security group named `grp-alz-audit-demo`, using Assigned membership and no role assignments. The group has been removed; its audit records remain according to retention.
+
+```kusto
+AuditLogs
+| where TimeGenerated > ago(2h)
+| where tostring(TargetResources) contains "grp-alz-audit-demo"
+| project TimeGenerated, ActivityDisplayName, Result, InitiatedBy, TargetResources
+| order by TimeGenerated desc
+```
+
+The observed events were `Add group` and `Delete group`, both successful. This example does not configure sign-in log collection.
+
+## Portal verification
+
+| Component | Portal location |
+|---|---|
+| Policy assignment | Policy > Assignments; filter scope to the lab resource group |
+| Subscription export | Subscription > Activity log > Export Activity Logs |
+| Blob export | Workload storage account > Monitoring > Diagnostic settings > Blob |
+| AMA extension | VM > Settings > Extensions + applications |
+| Syslog rule | Azure Monitor > Data Collection Rules |
+| Application telemetry | Application Insights > Performance / Failures, or workspace > Logs |
+| Identity export | Entra ID > Monitoring & health > Diagnostic settings |
+| Alerts | Azure Monitor > Alerts; Alert rules for configuration |
+
+## Costs and lifecycle
+
+The learning budget is EUR 50/month for the lab. Actual charges depend on runtime, ingestion, retention, alert evaluation, and other deployed resources.
+
+Indicative public EUR rates checked on December 6, 2026 for West Europe:
+
+| Component | Indicative rate |
+|---|---|
+| Standard B2s Linux VM | EUR 0.0438/hour of allocated runtime |
+| Standard SSD E4 LRS, 32 GB | Approximately EUR 2.19/month, excluding operations |
+| Standard IPv4 public IP | EUR 0.0046/hour, approximately EUR 3.36 per 730 hours |
+
+Together these components are approximately EUR 38 per 730-hour month before telemetry, other lab services, operations, traffic, and taxes. These are reference estimates, not a budget guarantee. See the [Azure Retail Prices API](https://prices.azure.com/api/retail/prices) for current rates.
+
+The workspace has 30-day retention and a configured daily quota of 0.1 GB. A daily cap is not a precise spending limit and can interrupt collection when reached.
+
+To pause VM compute charges, use **Stop** in the Azure portal and verify **Stopped (deallocated)**. Guest shutdown alone is insufficient. The disk and public IP remain billable. The lab retains them for future VM monitoring exercises. No guest log collection occurs while the VM is deallocated.
+
+Manage Terraform-owned resources through Terraform. Review a new plan before removing resources. Bootstrap storage, Entra federation, manual role assignments, and the tenant diagnostic setting have separate lifecycles; do not delete the remote state storage while it is still needed to manage the lab. Preserve unrelated diagnostic settings and resources from other labs.
+
+## Further exercises
+
+- Add guest memory, disk, and performance collection to VM monitoring.
+- Add application alert rules and an operational runbook.
+- Publish the local application to an Azure hosting service.
+- Revisit custom policies, multiple assignments, and initiatives.
+- Explore additional landing zone architecture patterns as separate changes.
+
+## References
+
+- [Terraform AzureRM backend](https://developer.hashicorp.com/terraform/language/backend/azurerm)
+- [GitHub OIDC with Microsoft Entra](https://learn.microsoft.com/en-us/entra/workload-id/workload-identity-federation-create-trust)
+- [Azure Activity Log](https://learn.microsoft.com/en-us/azure/azure-monitor/fundamentals/activity-log)
+- [Blob Storage monitoring](https://learn.microsoft.com/en-us/azure/storage/blobs/monitor-blob-storage)
+- [Azure Monitor Agent](https://learn.microsoft.com/en-us/azure/azure-monitor/agents/azure-monitor-agent-manage)
+- [Application Insights with OpenTelemetry](https://learn.microsoft.com/en-us/azure/azure-monitor/app/opentelemetry-enable?tabs=python)
+- [Entra diagnostic settings](https://learn.microsoft.com/en-us/entra/identity/monitoring-health/howto-configure-diagnostic-settings)
