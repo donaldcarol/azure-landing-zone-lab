@@ -33,6 +33,9 @@ resource "azurerm_linux_virtual_machine" "monitoring" {
   disable_password_authentication = true
   provision_vm_agent              = true
 
+  patch_mode                                             = "AutomaticByPlatform"
+  bypass_platform_safety_checks_on_user_schedule_enabled = false
+
   network_interface_ids = [
     azurerm_network_interface.monitoring.id
   ]

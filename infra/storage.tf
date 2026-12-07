@@ -17,10 +17,9 @@ resource "azurerm_storage_account" "workload" {
 }
 
 resource "azurerm_monitor_diagnostic_setting" "workload_blob" {
-  name                           = "diag-alz-workload-blob"
-  target_resource_id             = "${azurerm_storage_account.workload.id}/blobServices/default"
-  log_analytics_workspace_id     = azurerm_log_analytics_workspace.platform.id
-  log_analytics_destination_type = "Dedicated"
+  name                       = "diag-alz-workload-blob"
+  target_resource_id         = "${azurerm_storage_account.workload.id}/blobServices/default"
+  log_analytics_workspace_id = azurerm_log_analytics_workspace.platform.id
 
   enabled_log {
     category = "StorageRead"
