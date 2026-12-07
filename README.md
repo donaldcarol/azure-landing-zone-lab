@@ -16,7 +16,8 @@ flowchart TD
     APPLY --> STATE
     APPLY --> RG[Platform resource group / West Europe]
     RG --> NET[VNet / app and data subnets / NSGs]
-    RG --> POLICY[Allowed locations policy assignment]
+    RG --> POLICY[Allowed locations and required tag policies]
+    RG --> BUDGET[Monthly budget / EUR 50 / email notifications]
     RG --> VM[Ubuntu VM / managed identity / AMA]
     RG --> BLOB[Workload Blob Storage]
     VM -->|Syslog selected by DCR| LAW[Log Analytics workspace]
@@ -40,7 +41,8 @@ The public IP attached to the VM provides explicit outbound connectivity. The ap
 | Approval | Apply job uses the protected GitHub environment `lab` |
 | State | Azure Blob backend with Entra authentication and state locking |
 | Networking | `10.80.0.0/16` VNet, app and data subnets, subnet NSGs |
-| Governance | Resource-group-scoped policy requiring West Europe for applicable resources |
+| Governance | Resource-group-scoped policies requiring West Europe and the `owner` and `environment` tags for applicable resources |
+| Cost control | EUR 50 monthly resource group budget; direct email notifications at 80% and 100% |
 | Storage | Standard LRS workload account, private container, Shared Key disabled |
 | VM | Ubuntu 24.04, Standard B2s, 32 GB Standard SSD, system-assigned identity |
 | OS collection | Azure Monitor Agent, Syslog DCR, and VM association |
@@ -67,7 +69,8 @@ infra/
   main.tf                      # Platform resource group and tags
   network.tf                   # VNet and subnets
   security.tf                  # NSGs and subnet associations
-  policy.tf                    # Allowed locations assignment
+  policy.tf                    # Allowed locations and required tag assignments
+  budget.tf                    # Monthly budget and cost notification thresholds
   storage.tf                   # Workload storage, container, Blob diagnostics
   monitoring.tf                # Workspace, Activity Log export, action group
   alerts.tf                    # Policy deny alert
@@ -145,6 +148,48 @@ terraform providers lock -platform=windows_amd64 -platform=linux_amd64
 
 For local planning, sign in with Azure CLI, select the intended subscription, and supply both Terraform input variables. The GitHub variables are not automatically available in a local terminal.
 
+### Checking repeatability
+
+After applying a change, run the workflow again and check for `No changes` in the generated plan. The latest repeated workflow apply completed with `0 added, 0 changed, 0 destroyed`.
+
+Two configuration differences were investigated during this check:
+
+- **Blob diagnostics:** Azure returned a null `logAnalyticsDestinationType` while Terraform explicitly requested `Dedicated`. The optional `log_analytics_destination_type` argument was removed from the Blob diagnostic setting. Blob logs continue to use `StorageBlobLogs`, as verified in the lab.
+- **VM patching:** the VM had `AutomaticByPlatform` patching with the user-schedule safety bypass enabled, while Terraform proposed disabling the bypass. The VM configuration now explicitly declares `patch_mode = "AutomaticByPlatform"` and `bypass_platform_safety_checks_on_user_schedule_enabled = false`.
+
+These differences were addressed in the configuration without adding broad `ignore_changes` rules. Patching configuration is separate from AMA and the Syslog collection rule.
+
+## Governance: required resource tags
+
+The built-in **Require a tag on resources** definition is assigned twice using Terraform `for_each`:
+
+| Assignment | Required tag |
+|---|---|
+| `require-owner-tag-lab` | `owner` |
+| `require-environment-tag-lab` | `environment` |
+
+Both assignments have Deny enforcement and are scoped to `rg-alz-platform-lab`. The built-in policy uses Indexed mode and does not apply to resource groups or unsupported resource types. It checks the existence of the tag key, not whether the value is non-empty or belongs to an approved list. It does not automatically add tags or repair existing resources.
+
+The test below was denied because both tags were missing:
+
+```powershell
+az network nsg create --resource-group rg-alz-platform-lab --name nsg-tag-policy-test --location westeurope
+```
+
+The same creation succeeded with both tags present:
+
+```powershell
+az network nsg create --resource-group rg-alz-platform-lab --name nsg-tag-policy-test --location westeurope --tags owner=donaldcarol environment=lab
+```
+
+The temporary test NSG was then deleted:
+
+```powershell
+az network nsg delete --resource-group rg-alz-platform-lab --name nsg-tag-policy-test
+```
+
+Other applicable assignments remain in effect. Providing the required tags does not bypass the allowed-locations policy.
+
 ## Monitoring: five practical log sources
 
 | Source | Collection mechanism | Workspace table | Verified exercise |
@@ -166,7 +211,7 @@ The lab policy assignment is scoped to `rg-alz-platform-lab`. The built-in polic
 This deliberate test is expected to fail with `RequestDisallowedByPolicy`:
 
 ```powershell
-az network nsg create --resource-group rg-alz-platform-lab --name nsg-policy-test-eastus --location eastus
+az network nsg create --resource-group rg-alz-platform-lab --name nsg-policy-test-eastus --location eastus --tags owner=donaldcarol environment=lab
 ```
 
 ```kusto
@@ -290,6 +335,7 @@ The observed events were `Add group` and `Delete group`, both successful. This e
 | Component | Portal location |
 |---|---|
 | Policy assignment | Policy > Assignments; filter scope to the lab resource group |
+| Monthly budget | Platform resource group > Cost Management > Budgets |
 | Subscription export | Subscription > Activity log > Export Activity Logs |
 | Blob export | Workload storage account > Monitoring > Diagnostic settings > Blob |
 | AMA extension | VM > Settings > Extensions + applications |
@@ -301,6 +347,26 @@ The observed events were `Add group` and `Delete group`, both successful. This e
 ## Costs and lifecycle
 
 The learning budget is EUR 50/month for the lab. Actual charges depend on runtime, ingestion, retention, alert evaluation, and other deployed resources.
+
+### Configured monthly budget
+
+Terraform manages budget `budget-alz-platform-lab` through `infra/budget.tf`:
+
+| Setting | Value |
+|---|---|
+| Scope | `rg-alz-platform-lab` |
+| Amount | EUR 50, with the scope's currency verified as EUR |
+| Reset period | Monthly |
+| Validity | December 1, 2026 through December 1, 2027 |
+| First notification | Actual cost reaches or exceeds 80% / EUR 40 |
+| Second notification | Actual cost reaches or exceeds 100% / EUR 50 |
+| Recipient | `var.alert_email_address`, supplied by the GitHub variable `ALERT_EMAIL` |
+
+The budget covers costs attributed to this resource group. Bootstrap state storage in `rg-alz-bootstrap` and resources in other groups are outside this budget. Notifications are sent directly through `contact_emails`, so the portal showing no action group for this budget is expected.
+
+Budget notifications do not stop resources or impose a hard spending limit. Cost data and evaluation have delays; this is not a real-time cutoff.
+
+### Resource estimates and pausing compute
 
 Indicative public EUR rates checked on December 6, 2026 for West Europe:
 
@@ -335,3 +401,5 @@ Manage Terraform-owned resources through Terraform. Review a new plan before rem
 - [Azure Monitor Agent](https://learn.microsoft.com/en-us/azure/azure-monitor/agents/azure-monitor-agent-manage)
 - [Application Insights with OpenTelemetry](https://learn.microsoft.com/en-us/azure/azure-monitor/app/opentelemetry-enable?tabs=python)
 - [Entra diagnostic settings](https://learn.microsoft.com/en-us/entra/identity/monitoring-health/howto-configure-diagnostic-settings)
+- [Azure Cost Management budgets](https://learn.microsoft.com/en-us/azure/cost-management-billing/costs/tutorial-acm-create-budgets)
+- [Built-in required tag policy](https://github.com/Azure/azure-policy/blob/master/built-in-policies/policyDefinitions/Tags/RequireTag_Deny.json)
