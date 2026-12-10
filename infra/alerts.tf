@@ -97,7 +97,7 @@ resource "azurerm_monitor_scheduled_query_rules_alert_v2" "heartbeat_missing" {
   evaluation_frequency    = "PT5M"
   window_duration         = "PT10M"
   severity                = 2
-  enabled                 = true
+  enabled                 = false
   auto_mitigation_enabled = true
 
   criteria {
