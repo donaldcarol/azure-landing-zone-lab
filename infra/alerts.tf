@@ -44,7 +44,7 @@ resource "azurerm_monitor_scheduled_query_rules_alert_v2" "root_disk_low" {
   resource_group_name = azurerm_resource_group.platform.name
   location            = azurerm_log_analytics_workspace.platform.location
 
-  display_name = "TEST - Linux VM root disk alert"
+  display_name = "Linux VM root filesystem free space below 20%"
   description  = "Detects low free space on the monitoring VM root filesystem."
 
   scopes                = [azurerm_log_analytics_workspace.platform.id]
@@ -70,7 +70,7 @@ resource "azurerm_monitor_scheduled_query_rules_alert_v2" "root_disk_low" {
     resource_id_column      = "_ResourceId"
     time_aggregation_method = "Average"
     operator                = "LessThan"
-    threshold               = 100
+    threshold               = 20
 
     failing_periods {
       minimum_failing_periods_to_trigger_alert = 1
