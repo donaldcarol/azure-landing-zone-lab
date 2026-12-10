@@ -20,13 +20,14 @@ flowchart TD
     RG --> BUDGET[Monthly budget / EUR 50 / email notifications]
     RG --> VM[Ubuntu VM / managed identity / AMA]
     RG --> BLOB[Workload Blob Storage]
-    VM -->|Syslog selected by DCR| LAW[Log Analytics workspace]
+    VM -->|AMA: Syslog, performance counters, Heartbeat| LAW[Log Analytics workspace]
     BLOB -->|Blob diagnostic setting| LAW
     SUB[Subscription Activity Log] -->|Administrative and Policy| LAW
     ENTRA[Entra ID audit events] -->|Tenant diagnostic setting / manual setup| LAW
     APP[Local Flask application] -->|Microsoft OpenTelemetry| AI[Application Insights]
     AI --> LAW
-    LAW --> ALERT[Policy deny log alert]
+    LAW --> DASH[Portal dashboard / pinned KQL charts]
+    LAW --> ALERT[Policy deny, low disk space, missing Heartbeat alerts]
     ALERT --> AG[Action group / email]
 ```
 
@@ -45,9 +46,10 @@ The public IP attached to the VM provides explicit outbound connectivity. The ap
 | Cost control | EUR 50 monthly resource group budget; direct email notifications at 80% and 100% |
 | Storage | Standard LRS workload account, private container, Shared Key disabled |
 | VM | Ubuntu 24.04, Standard B2s, 32 GB Standard SSD, system-assigned identity |
-| OS collection | Azure Monitor Agent, Syslog DCR, and VM association |
+| OS collection | AMA with a Linux DCR for Syslog and CPU, memory, and disk counters; agent Heartbeat verification |
+| VM dashboard | CPU/memory and root filesystem charts pinned manually in the Azure portal |
 | Application collection | Local Flask application instrumented with Microsoft OpenTelemetry |
-| Alerting | Policy-denial query alert connected to an email action group |
+| Alerting | Policy-denial, low root disk space, and missing agent Heartbeat log alerts connected to an email action group |
 | Identity audit | Entra `AuditLogs` export configured separately in the portal |
 
 Private subnets have default outbound access disabled. The data subnet permits inbound PostgreSQL traffic on TCP 5432 from the app subnet, then denies other inbound traffic. The app subnet denies all inbound traffic. NSGs are stateful; these inbound rules do not block response traffic for permitted outbound connections.
@@ -73,9 +75,9 @@ infra/
   budget.tf                    # Monthly budget and cost notification thresholds
   storage.tf                   # Workload storage, container, Blob diagnostics
   monitoring.tf                # Workspace, Activity Log export, action group
-  alerts.tf                    # Policy deny alert
+  alerts.tf                    # Policy deny, low root disk space, missing Heartbeat
   monitoring-vm.tf             # Public IP, NIC, and Linux VM
-  monitoring-syslog.tf         # AMA, DCR, and association
+  monitoring-syslog.tf         # AMA, Syslog/performance DCR, and association
   application-insights.tf      # Workspace-based Application Insights
 apps/monitoring-demo/
   app.py                       # Local Flask application: success and error routes
@@ -196,7 +198,7 @@ Other applicable assignments remain in effect. Providing the required tags does 
 |---|---|---|---|
 | Subscription management operations | Subscription diagnostic setting | `AzureActivity` | Policy denied an East US NSG deployment |
 | Blob data operations | Diagnostic setting on `/blobServices/default` | `StorageBlobLogs` | Upload, download, and delete |
-| Linux guest OS | AMA + DCR + association | `Syslog` | Warning collected; Info filtered out |
+| Linux guest OS | AMA + DCR + association; agent Heartbeat | `Syslog`, `Perf`, `Heartbeat` | Syslog filtering, performance charts, disk and Heartbeat alert tests |
 | Application | Microsoft OpenTelemetry + Application Insights | `AppRequests`, `AppExceptions` | HTTP 200, HTTP 500, and correlated exception |
 | Entra tenant audit | Tenant diagnostic setting, configured manually | `AuditLogs` | Test group created and deleted |
 
@@ -265,7 +267,7 @@ Syslog
 | order by TimeGenerated desc
 ```
 
-AMA collects guest OS data according to a DCR. Azure platform metrics such as VM CPU are also available without AMA. Guest memory and additional OS data require suitable collection configuration; this lab DCR currently configures Syslog only.
+AMA collects guest OS data according to a DCR. Azure platform metrics such as VM CPU are also available without AMA. The lab DCR now collects both Syslog and performance counters; see [VM monitoring, dashboard, and alert tests](#vm-monitoring-dashboard-and-alert-tests) for the performance configuration and exercises.
 
 ### 4. Local application telemetry
 
@@ -330,6 +332,158 @@ AuditLogs
 
 The observed events were `Add group` and `Delete group`, both successful. This example does not configure sign-in log collection.
 
+## VM monitoring, dashboard, and alert tests
+
+The following exercises were completed on December 10, 2026 using `vm-alz-monitoring-lab`. The existing AMA installation, workspace, DCR, and VM association were reused.
+
+### Data collection and interpretation
+
+`infra/monitoring-syslog.tf` adds these counters to the existing Linux DCR with a 60-second sampling interval. Its data flow routes both `Microsoft-Syslog` and `Microsoft-Perf` to `platform-workspace`.
+
+| Signal | Counter configured in the DCR | Workspace data |
+|---|---|---|
+| Guest CPU usage | `Processor(*)\% Processor Time` | `Perf`; per-CPU instances and aggregate instance `total` |
+| Used memory percentage | `Memory(*)\% Used Memory` | `Perf`; instance `Memory` |
+| Free filesystem space percentage | `Logical Disk(*)\% Free Space` | `Perf`; mount points including `/` |
+| Agent heartbeat | Periodic AMA health signal | `Heartbeat` |
+
+CPU, memory, and free space values are percentages. A sample count is the number of records, not a usage percentage. Mount points such as `/boot`, `/dev`, and `/run` do not each represent a separate Azure managed disk; some are special or temporary filesystems. The root filesystem exercise filters to `/`.
+
+Average and peak CPU/memory over the last 30 minutes:
+
+```kusto
+Perf
+| where TimeGenerated > ago(30m)
+| where Computer =~ "vm-alz-monitoring-lab"
+| where
+    (ObjectName == "Processor"
+        and CounterName == "% Processor Time"
+        and InstanceName == "total")
+    or
+    (ObjectName == "Memory"
+        and CounterName == "% Used Memory"
+        and InstanceName == "Memory")
+| extend Indicator = iff(ObjectName == "Processor", "CPU", "Memory")
+| summarize
+    AveragePercent = round(avg(CounterValue), 2),
+    PeakPercent = round(max(CounterValue), 2),
+    Samples = count()
+    by Indicator
+```
+
+The peak is the maximum collected sample; short spikes between samples can be missed. These guest counters are stored in Log Analytics. They do not automatically appear in the VM's platform Metrics selector.
+
+### Dashboard
+
+The portal dashboard is named **Azure Landing Zone Lab**. It was configured manually and is not provisioned by this repository's Terraform configuration.
+
+Run the following queries in **law-alz-platform-lab > Logs**, then use **Pin to dashboard**. Open the dashboard from the Azure portal menu. To rename a tile, use dashboard Edit mode and the tile's settings, override its title if required, apply the change, and save the dashboard.
+
+**VM - CPU and memory usage**:
+
+```kusto
+Perf
+| where TimeGenerated > ago(30m)
+| where Computer =~ "vm-alz-monitoring-lab"
+| where
+    (ObjectName == "Processor"
+        and CounterName == "% Processor Time"
+        and InstanceName == "total")
+    or
+    (ObjectName == "Memory"
+        and CounterName == "% Used Memory"
+        and InstanceName == "Memory")
+| extend Indicator = iff(ObjectName == "Processor", "CPU", "Memory")
+| summarize UsagePercent = avg(CounterValue)
+    by bin(TimeGenerated, 1m), Indicator
+| render timechart
+```
+
+**VM - Root filesystem free space (%)**:
+
+```kusto
+Perf
+| where TimeGenerated > ago(30m)
+| where Computer =~ "vm-alz-monitoring-lab"
+| where ObjectName == "Logical Disk"
+| where CounterName == "% Free Space"
+| where InstanceName == "/"
+| summarize FreeSpacePercent = avg(CounterValue)
+    by bin(TimeGenerated, 1m)
+| render timechart
+```
+
+`bin(TimeGenerated, 1m)` groups samples into one-minute buckets. A free space value of 70 means 70% free and approximately 30% used. A nearly flat disk chart is expected when files are not being added or removed.
+
+### Alert rules and verified tests
+
+Both VM rules are Terraform-managed in `infra/alerts.tf`, use severity 2, and invoke the existing `ag-alz-platform-lab` action group. The query scope is the workspace; each query filters the specific VM by its `_ResourceId`.
+
+| Rule | Condition | Evaluation / lookback | Test result |
+|---|---|---|---|
+| `alert-alz-root-disk-low` | Average root free space below 20% | Every 5 minutes / last 5 minutes | Temporarily raised threshold to 100%; Fired and email confirmed; restored threshold to 20% |
+| `alert-alz-heartbeat-missing` | Heartbeat row count below 1 | Every 5 minutes / last 10 minutes | Stopped AMA while VM stayed running; Fired and notification confirmed; restarted AMA; Resolved and recovery email confirmed |
+
+The disk test changed the threshold instead of filling the filesystem. Its normal threshold and display name were restored after the test. The latest repository configuration has the Heartbeat rule disabled (`enabled = false`) for planned lab downtime; re-enable it through Terraform when resuming the exercise. This describes the committed configuration, not a live check of Azure's current state.
+
+`PT5M` and `PT10M` are ISO 8601 durations. `evaluation_frequency` controls how often a rule runs; `window_duration` controls how much recent data it examines. The alert service applies the time window even though the rule's KQL does not contain `ago(10m)`.
+
+The Heartbeat query returns a row per signal. `time_aggregation_method = "Count"`, `operator = "LessThan"`, and `threshold = 1` mean that zero rows in the evaluation window satisfy the condition. Missing Heartbeat indicates a collection problem: VM shutdown, agent failure, connectivity, or ingestion delay can all be involved. It is not proof by itself that the VM is down.
+
+### Stop and restart AMA for the Heartbeat test
+
+Use **VM > Operations > Run command > RunShellScript**. Stop only the monitoring agent and verify the service state:
+
+```bash
+set -e
+systemctl stop azuremonitoragent
+systemctl show azuremonitoragent --property=ActiveState --property=SubState
+date -u
+```
+
+Expected state: `ActiveState=inactive` and `SubState=dead`. Confirm that new Heartbeat records stop arriving, then allow the ten-minute lookback to expire and the next evaluation to run. Stopping AMA also pauses guest performance and Syslog collection. Run Command uses the separate Azure VM Agent and remains available.
+
+After the test, restart AMA:
+
+```bash
+set -e
+systemctl start azuremonitoragent
+systemctl is-active azuremonitoragent
+```
+
+Expected state: `active`. Check the latest signal in the workspace:
+
+```kusto
+Heartbeat
+| where TimeGenerated > ago(1h)
+| where Computer =~ "vm-alz-monitoring-lab"
+| summarize LastHeartbeat = max(TimeGenerated)
+| extend MinutesSinceHeartbeat = datetime_diff("minute", now(), LastHeartbeat)
+```
+
+The test initially still showed ten signals in the last ten minutes. The stop was then confirmed explicitly before testing again. This illustrates why checking the actual data is necessary when an alert has not fired.
+
+### Alert state and recovery
+
+Use **Azure Monitor > Alerts** for fired/resolved instances; **Alert rules** shows configuration even when no incident is active. The Heartbeat alert is associated with the workspace, so a filter limited to the VM resource can hide it.
+
+- `enabled` controls whether the rule evaluates data.
+- `auto_mitigation_enabled = true` enables stateful automatic resolution after the condition clears. It does not restart the VM or agent, or repair the filesystem.
+- For these five-minute log search alerts, automatic resolution requires the condition to remain clear for three frequency periods, approximately 15 minutes, plus processing timing.
+- Remove the **Alert condition: Fired** filter to see resolved alerts; otherwise they disappear from that list when resolved.
+- **User response: New** is separate from the system's Fired/Resolved condition and can remain New after recovery.
+
+The lab confirmed both failure and recovery notifications for the Heartbeat test. For a production VM availability requirement, evaluate a platform availability metric alert separately; agent health and machine availability are different signals.
+
+### Planned lab shutdown and startup
+
+1. Before intentionally stopping the VM, set `enabled = false` only in the `heartbeat_missing` rule and apply through the workflow.
+2. Stop the VM in the portal and verify **Stopped (deallocated)**. The disk and public IP remain allocated and billable.
+3. On startup, start the VM and verify AMA is active and fresh Heartbeat records are arriving.
+4. Set the Heartbeat rule back to `enabled = true` and apply through Terraform.
+
+This procedure avoids treating planned lab shutdowns as incidents. Disabling the Heartbeat rule does not disable the other alert rules.
+
 ## Portal verification
 
 | Component | Portal location |
@@ -339,7 +493,8 @@ The observed events were `Add group` and `Delete group`, both successful. This e
 | Subscription export | Subscription > Activity log > Export Activity Logs |
 | Blob export | Workload storage account > Monitoring > Diagnostic settings > Blob |
 | AMA extension | VM > Settings > Extensions + applications |
-| Syslog rule | Azure Monitor > Data Collection Rules |
+| Syslog and performance rule | Azure Monitor > Data Collection Rules |
+| VM dashboard | Azure portal > Dashboard > Azure Landing Zone Lab |
 | Application telemetry | Application Insights > Performance / Failures, or workspace > Logs |
 | Identity export | Entra ID > Monitoring & health > Diagnostic settings |
 | Alerts | Azure Monitor > Alerts; Alert rules for configuration |
@@ -380,14 +535,14 @@ Together these components are approximately EUR 38 per 730-hour month before tel
 
 The workspace has 30-day retention and a configured daily quota of 0.1 GB. A daily cap is not a precise spending limit and can interrupt collection when reached.
 
-To pause VM compute charges, use **Stop** in the Azure portal and verify **Stopped (deallocated)**. Guest shutdown alone is insufficient. The disk and public IP remain billable. The lab retains them for future VM monitoring exercises. No guest log collection occurs while the VM is deallocated.
+To pause VM compute charges, follow the [planned shutdown procedure](#planned-lab-shutdown-and-startup), use **Stop** in the Azure portal, and verify **Stopped (deallocated)**. Guest shutdown alone is insufficient. The disk and public IP remain billable. The lab retains them for future VM monitoring exercises. No guest log collection occurs while the VM is deallocated. Log alert rules can incur evaluation charges independently of VM runtime; disabling the Heartbeat rule does not disable other rules.
 
 Manage Terraform-owned resources through Terraform. Review a new plan before removing resources. Bootstrap storage, Entra federation, manual role assignments, and the tenant diagnostic setting have separate lifecycles; do not delete the remote state storage while it is still needed to manage the lab. Preserve unrelated diagnostic settings and resources from other labs.
 
 ## Further exercises
 
-- Add guest memory, disk, and performance collection to VM monitoring.
-- Add application alert rules and an operational runbook.
+- Add application alert rules and an application incident runbook.
+- Extend VM monitoring with production availability checks and maintenance notification handling.
 - Publish the local application to an Azure hosting service.
 - Revisit custom policies, multiple assignments, and initiatives.
 - Explore additional landing zone architecture patterns as separate changes.
@@ -403,3 +558,7 @@ Manage Terraform-owned resources through Terraform. Review a new plan before rem
 - [Entra diagnostic settings](https://learn.microsoft.com/en-us/entra/identity/monitoring-health/howto-configure-diagnostic-settings)
 - [Azure Cost Management budgets](https://learn.microsoft.com/en-us/azure/cost-management-billing/costs/tutorial-acm-create-budgets)
 - [Built-in required tag policy](https://github.com/Azure/azure-policy/blob/master/built-in-policies/policyDefinitions/Tags/RequireTag_Deny.json)
+- [Performance counter collection with AMA](https://learn.microsoft.com/en-us/azure/azure-monitor/vm/data-collection-performance)
+- [Azure Monitor guest metric and legacy counter reference](https://learn.microsoft.com/en-us/azure/azure-monitor/vm/metrics-guest-reference)
+- [Pin log query charts to dashboards](https://learn.microsoft.com/en-us/azure/azure-monitor/visualize/tutorial-logs-dashboards)
+- [Stateful alert resolution](https://learn.microsoft.com/en-us/azure/azure-monitor/alerts/alerts-overview#stateful-alerts)
