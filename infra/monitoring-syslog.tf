@@ -37,10 +37,26 @@ resource "azurerm_monitor_data_collection_rule" "linux_syslog" {
         "Emergency"
       ]
     }
+
+    performance_counter {
+      name                          = "linux-performance"
+      streams                       = ["Microsoft-Perf"]
+      sampling_frequency_in_seconds = 60
+
+      counter_specifiers = [
+        "Processor(*)\\% Processor Time",
+        "Memory(*)\\% Used Memory",
+        "Logical Disk(*)\\% Free Space"
+      ]
+    }
   }
 
   data_flow {
-    streams      = ["Microsoft-Syslog"]
+    streams = [
+      "Microsoft-Syslog",
+      "Microsoft-Perf"
+    ]
+
     destinations = ["platform-workspace"]
   }
 
