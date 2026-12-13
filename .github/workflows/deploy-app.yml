@@ -1,0 +1,61 @@
+name: Deploy monitoring demo
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+# Serialize app deployments with Terraform changes to the same lab.
+concurrency:
+  group: terraform-landing-zone-lab
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: lab
+
+    env:
+      RESOURCE_GROUP: rg-alz-platform-lab
+      WEB_APP_NAME: app-alz-demo-dc01
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Package application source
+        working-directory: apps/monitoring-demo
+        run: |
+          zip "$RUNNER_TEMP/monitoring-demo.zip" app.py requirements.txt
+          unzip -t "$RUNNER_TEMP/monitoring-demo.zip"
+
+      - name: Sign in to Azure using OIDC
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906
+        with:
+          client-id: ${{ vars.AZURE_APPLY_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Show application URL
+        run: |
+          APP_HOST=$(az webapp show \
+            --resource-group "$RESOURCE_GROUP" \
+            --name "$WEB_APP_NAME" \
+            --query defaultHostName --output tsv)
+          test -n "$APP_HOST"
+          printf 'Application URL: https://%s\n' "$APP_HOST"
+
+      - name: Deploy application source
+        run: |
+          az webapp deploy \
+            --resource-group "$RESOURCE_GROUP" \
+            --name "$WEB_APP_NAME" \
+            --src-path "$RUNNER_TEMP/monitoring-demo.zip" \
+            --type zip \
+            --track-status false \
+            --enriched-errors true
