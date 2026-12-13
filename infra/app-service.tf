@@ -24,7 +24,8 @@ resource "azurerm_linux_web_app" "demo" {
     ftps_state              = "Disabled"
     minimum_tls_version     = "1.2"
     scm_minimum_tls_version = "1.2"
-    # App Service detects app.py and starts Flask with Gunicorn after deployment.
+    # Clear the custom command and use automatic Flask detection.
+    app_command_line = ""
 
     application_stack {
       python_version = "3.14"
