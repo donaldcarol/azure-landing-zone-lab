@@ -1,0 +1,14 @@
+{
+  "Name": "ALZ App Service Configuration Reader",
+  "IsCustom": true,
+  "Description": "Supplement Reader with access to App Service sensitive configuration for Terraform refresh and plan. Assign only to the lab Web App.",
+  "Actions": [
+    "Microsoft.Web/sites/config/list/action"
+  ],
+  "NotActions": [],
+  "DataActions": [],
+  "NotDataActions": [],
+  "AssignableScopes": [
+    "/subscriptions/b7ce91a3-5078-4af1-93ad-6c9d2218a4b1/resourceGroups/rg-alz-platform-lab"
+  ]
+}
