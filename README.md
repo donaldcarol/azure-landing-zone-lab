@@ -24,14 +24,18 @@ flowchart TD
     BLOB -->|Blob diagnostic setting| LAW
     SUB[Subscription Activity Log] -->|Administrative and Policy| LAW
     ENTRA[Entra ID audit events] -->|Tenant diagnostic setting / manual setup| LAW
-    APP[Local Flask application] -->|Microsoft OpenTelemetry| AI[Application Insights]
+    GH --> REVIEWAPP[GitHub environment: lab / app deployment approval]
+    REVIEWAPP -->|OIDC: apply identity / source ZIP| WEB[Linux App Service / Python 3.14 / F1]
+    RG --> WEB
+    WEB -->|Flask / Microsoft OpenTelemetry| AI[Application Insights]
+    APP[Optional local Flask application] -->|Microsoft OpenTelemetry| AI
     AI --> LAW
     LAW --> DASH[Portal dashboard / pinned KQL charts]
-    LAW --> ALERT[Policy deny, low disk space, missing Heartbeat alerts]
+    LAW --> ALERT[Policy deny, low disk space, missing Heartbeat, HTTP 500 alerts]
     ALERT --> AG[Action group / email]
 ```
 
-The public IP attached to the VM provides explicit outbound connectivity. The app subnet NSG blocks inbound connections, including SSH. Administration uses Azure Run Command. The Flask application currently runs on the developer's computer, independently of the Azure VM.
+The public IP attached to the VM provides explicit outbound connectivity. The app subnet NSG blocks inbound connections, including SSH. Administration uses Azure Run Command. The Flask application runs separately in Linux App Service and can also be exercised locally. The F1 Web App has a public HTTPS endpoint and is not integrated with the lab subnets or their NSGs.
 
 ## Implemented components
 
@@ -48,8 +52,9 @@ The public IP attached to the VM provides explicit outbound connectivity. The ap
 | VM | Ubuntu 24.04, Standard B2s, 32 GB Standard SSD, system-assigned identity |
 | OS collection | AMA with a Linux DCR for Syslog and CPU, memory, and disk counters; agent Heartbeat verification |
 | VM dashboard | CPU/memory and root filesystem charts pinned manually in the Azure portal |
-| Application collection | Local Flask application instrumented with Microsoft OpenTelemetry |
-| Alerting | Policy-denial, low root disk space, and missing agent Heartbeat log alerts connected to an email action group |
+| Application hosting | Python 3.14 Linux Web App on a Free F1 App Service Plan; source deployment through GitHub Actions |
+| Application collection | Flask application instrumented in code with Microsoft OpenTelemetry, using the existing Application Insights resource |
+| Alerting | Policy-denial, low root disk space, missing agent Heartbeat, and HTTP 500 log alerts connected to an email action group |
 | Identity audit | Entra `AuditLogs` export configured separately in the portal |
 
 Private subnets have default outbound access disabled. The data subnet permits inbound PostgreSQL traffic on TCP 5432 from the app subnet, then denies other inbound traffic. The app subnet denies all inbound traffic. NSGs are stateful; these inbound rules do not block response traffic for permitted outbound connections.
@@ -60,9 +65,11 @@ Private subnets have default outbound access disabled. The data subnet permits i
 .github/workflows/
   azure-oidc-check.yml         # OIDC, subscription, and state storage access checks
   terraform-plan.yml           # Saved plan, approval, and apply
+  deploy-app.yml               # Approved OIDC deployment of the Flask source ZIP
 bootstrap/roles/
   resource-group-bootstrap.json
   activity-log-export.json
+  app-service-config-reader.json
 infra/
   backend.tf                   # Existing remote state storage
   versions.tf                  # Terraform and provider requirements
@@ -79,8 +86,11 @@ infra/
   monitoring-vm.tf             # Public IP, NIC, and Linux VM
   monitoring-syslog.tf         # AMA, Syslog/performance DCR, and association
   application-insights.tf      # Workspace-based Application Insights
+  app-service.tf               # Linux F1 plan, Python Web App, application settings
+  app-alerts.tf                # HTTP 500 scheduled query alert
 apps/monitoring-demo/
-  app.py                       # Local Flask application: success and error routes
+  app.py                       # Flask success and error routes; OpenTelemetry setup
+  requirements.txt             # Flask, Gunicorn, Microsoft OpenTelemetry
 ```
 
 ## Prerequisites and bootstrap
@@ -95,7 +105,7 @@ apps/monitoring-demo/
 
 The existing backend uses account `stalztfstatedc01`, container `tfstate`, and blob key `landing-zone-lab.tfstate`. These bootstrap resources are separate from the workload resources in `infra/`. The workload account is `stalzworkloaddc01`, with container `monitoring-demo`.
 
-When adapting the repository, replace the globally unique storage account names, backend configuration, subscription scopes in bootstrap role definitions, and identity configuration. The provider disables automatic resource provider registration; an authorized subscription administrator must register any missing providers.
+When adapting the repository, replace the globally unique storage account and Web App names, backend configuration, scopes in bootstrap role definitions, and identity configuration. The provider disables automatic resource provider registration; an authorized subscription administrator must register any missing providers, including Microsoft.Web for App Service.
 
 ### Identity and access model
 
@@ -104,13 +114,16 @@ The lab uses the following separately configured assignments:
 | Identity | Role | Scope |
 |---|---|---|
 | Plan identity | Reader | Subscription |
-| Plan and apply identities | Storage Blob Data Contributor | Terraform state container |
+| Plan identity | Custom App Service Configuration Reader | Demo Web App only |
+| Plan and apply identities | Storage Blob Data Contributor | Terraform state storage account |
 | Apply identity | Contributor | Platform resource group |
 | Apply identity | Resource Policy Contributor | Platform resource group |
 | Apply identity | Custom Activity Log Export Operator | Subscription |
 | Interactive user | Storage Blob Data Contributor | Workload demo container, for Blob exercises |
 
 The plan identity needs state write permissions for locking. Azure resource ownership does not automatically grant Blob data access through Entra ID.
+
+Terraform also reads protected App Service configuration during refresh. Reader alone does not include `Microsoft.Web/sites/config/list/action`. The custom role in `bootstrap/roles/app-service-config-reader.json` adds only this operation and is assigned to `app-alz-demo-dc01`. It permits reading sensitive app settings and connection strings; it does not permit configuration changes. The deployment workflow reuses the apply identity's existing resource-group Contributor assignment.
 
 The resource group bootstrap custom role was used temporarily to create the platform resource group. Its assignment was removed after resource-group-scoped permissions were established. The Activity Log Export Operator role manages diagnostic settings at its assigned subscription scope and descendants; its permissions are not limited to one named setting.
 
@@ -130,7 +143,7 @@ Repository variables:
 
 Create environment `lab` with variable `AZURE_APPLY_CLIENT_ID` for the apply identity. Configure a required reviewer and restrict deployment branches to `main`. In the solo lab, self-review is allowed and administrator bypass is disabled. Save and verify the reviewer setting: merely naming an environment does not enforce approval.
 
-The workflow maps the email and public key to `TF_VAR_alert_email_address` and `TF_VAR_vm_admin_ssh_public_key`. Terraform uses OIDC environment variables directly; the separate OIDC check workflow also demonstrates `azure/login`.
+The Terraform workflow maps the email and public key to `TF_VAR_alert_email_address` and `TF_VAR_vm_admin_ssh_public_key`. Terraform uses OIDC environment variables directly. The OIDC check and application deployment workflows use `azure/login`; application deployment uses `AZURE_APPLY_CLIENT_ID` from environment `lab`.
 
 ## Deployment workflow
 
@@ -140,7 +153,7 @@ The workflow maps the email and public key to `TF_VAR_alert_email_address` and `
 4. Review the plan before approving deployment in environment `lab`.
 5. The apply job downloads and applies the saved binary plan from the same run.
 
-The plan job checks formatting, initializes the backend, validates the configuration, and generates `tfplan`. The artifact is retained for one day. The apply job initializes the same backend and applies that saved plan. A concurrency group serializes this workflow; backend locking also coordinates access to the state. Saved plans may contain sensitive values and should be treated as sensitive artifacts.
+The plan job checks formatting, initializes the backend, validates the configuration, and generates `tfplan`. The artifact is retained for one day. The apply job initializes the same backend and applies that saved plan. Terraform and application deployment share a concurrency group, preventing those workflows from changing the lab simultaneously. Backend locking also coordinates access to the state. Saved plans may contain sensitive values and should be treated as sensitive artifacts.
 
 The workflow uses pinned action commit SHAs and `terraform init -lockfile=readonly`. Keep `infra/.terraform.lock.hcl` committed. If adding provider checksums for both local Windows and the Linux runner, run from `infra/` and commit the updated lock file:
 
@@ -199,7 +212,7 @@ Other applicable assignments remain in effect. Providing the required tags does 
 | Subscription management operations | Subscription diagnostic setting | `AzureActivity` | Policy denied an East US NSG deployment |
 | Blob data operations | Diagnostic setting on `/blobServices/default` | `StorageBlobLogs` | Upload, download, and delete |
 | Linux guest OS | AMA + DCR + association; agent Heartbeat | `Syslog`, `Perf`, `Heartbeat` | Syslog filtering, performance charts, disk and Heartbeat alert tests |
-| Application | Microsoft OpenTelemetry + Application Insights | `AppRequests`, `AppExceptions` | HTTP 200, HTTP 500, and correlated exception |
+| Application | Microsoft OpenTelemetry + Application Insights | `AppRequests`, `AppExceptions` | Local and App Service HTTP 200/500 requests, exception correlation, and HTTP 500 alert email |
 | Entra tenant audit | Tenant diagnostic setting, configured manually | `AuditLogs` | Test group created and deleted |
 
 Subscription Activity Log export includes Administrative and Policy events across the subscription. Filtering by resource group in KQL limits query results, not ingestion. Entra export is tenant-wide. An existing export named `diagnostic new` to an older monitoring workspace was preserved.
@@ -269,7 +282,9 @@ Syslog
 
 AMA collects guest OS data according to a DCR. Azure platform metrics such as VM CPU are also available without AMA. The lab DCR now collects both Syslog and performance counters; see [VM monitoring, dashboard, and alert tests](#vm-monitoring-dashboard-and-alert-tests) for the performance configuration and exercises.
 
-### 4. Local application telemetry
+### 4. Application telemetry
+
+The Flask application was first exercised locally, then published to Azure App Service on December 14, 2026. Both use the same code-level OpenTelemetry setup and workspace-based Application Insights resource. App Service publishing and the verified HTTP 500 alert are described in [App Service deployment and HTTP 500 alert](#app-service-deployment-and-http-500-alert).
 
 From the repository root, prepare an isolated environment:
 
@@ -309,6 +324,8 @@ AppRequests
 ```
 
 The shared `OperationId` links the request to its cause. Workspace table names are used here; the Application Insights query scope can expose aliases such as `requests` and `exceptions`.
+
+The hosted test produced two exception records for each failed operation: the Flask error log and the instrumented exception. Multiple exception rows with the same `OperationId` do not mean multiple failed HTTP requests. The HTTP 500 alert counts `AppRequests`, not exception records.
 
 ### 5. Entra audit logs
 
@@ -484,6 +501,106 @@ The lab confirmed both failure and recovery notifications for the Heartbeat test
 
 This procedure avoids treating planned lab shutdowns as incidents. Disabling the Heartbeat rule does not disable the other alert rules.
 
+## App Service deployment and HTTP 500 alert
+
+### Hosting and configuration
+
+Terraform manages the hosting resources in `infra/app-service.tf`:
+
+| Resource or setting | Configuration |
+|---|---|
+| App Service Plan | `asp-alz-demo-lab`, Linux, Free F1, West Europe |
+| Web App | `app-alz-demo-dc01`, Python 3.14 |
+| Public endpoint | `https://app-alz-demo-dc01.azurewebsites.net/` |
+| Transport and publishing | HTTPS required; FTP disabled; FTP and WebDeploy basic authentication disabled |
+| Always On | Disabled because F1 does not support it |
+| Startup command | Explicitly empty; App Service detects `app.py` and starts Flask with Gunicorn |
+| Tags | Inherited from the platform resource group |
+
+The application settings are separate from the Python source:
+
+| App setting | Purpose |
+|---|---|
+| `APPLICATIONINSIGHTS_CONNECTION_STRING` | Telemetry destination from the existing `azurerm_application_insights.demo` resource |
+| `OTEL_SERVICE_NAME` | Identifies telemetry as `alz-monitoring-demo` |
+| `SCM_DO_BUILD_DURING_DEPLOYMENT` | `true`: enables server-side build and dependency installation from `requirements.txt` |
+
+The app calls `use_microsoft_opentelemetry` in `app.py`. It does not depend on the App Service-managed monitoring agent. The portal displayed a runtime-support warning for Python 3.14; code-level collection was nevertheless verified in `AppRequests` and `AppExceptions`. Do not enable a second instrumentation path without reviewing duplicate telemetry risks.
+
+### Source deployment workflow
+
+Infrastructure provisioning and code publishing are separate operations:
+
+1. Run **Terraform plan and apply** to prepare or update the hosting resources.
+2. Push application changes, then run **Deploy monitoring demo** on `main`.
+3. Approve deployment to the protected GitHub environment `lab`.
+4. The Ubuntu runner checks out the repository and creates a ZIP containing only `app.py` and `requirements.txt` at the archive root.
+5. `unzip -t` checks archive integrity on the runner; it does not extract the application there.
+6. `azure/login` authenticates using the apply identity through OIDC.
+7. `az webapp deploy --type zip` sends the archive to App Service, which extracts the source, installs dependencies, and starts the app.
+
+No local virtual environment, Terraform state, or developer credentials are included in the ZIP. Gunicorn runs the Flask application in App Service; the `app.run` block is only used for local execution.
+
+The workflow uses `--track-status false`. A successful command confirms package acceptance, not application readiness or completion of all server-side build work. Allow for startup time. If needed, inspect **Web App > Deployment Center > Logs** or `az webapp log deployment show` to investigate build failures.
+
+### Verified hosted application test
+
+The following results were observed on December 14, 2026:
+
+| Request | Expected and observed result |
+|---|---|
+| `GET /` | HTTP 200, `Success = true`, greeting returned; observed request duration 2 ms |
+| `GET /error` | Intentional HTTP 500, `Success = false`; observed request duration 20 ms |
+| Exception | `RuntimeError`: `Intentional error for the monitoring lab`, linked through `OperationId` |
+
+Observed durations are individual samples, not performance guarantees. From the workspace, inspect hosted requests with:
+
+```kusto
+AppRequests
+| where TimeGenerated > ago(30m)
+| where AppRoleName == "alz-monitoring-demo"
+| where tostring(parse_url(Url).Host) =~ "app-alz-demo-dc01.azurewebsites.net"
+| project TimeGenerated, Name, ResultCode, Success, DurationMs, OperationId
+| order by TimeGenerated desc
+```
+
+The host filter separates Web App traffic from the optional local application, which uses the same service name. The observed `Url` used HTTP behind the platform proxy even though the public endpoint requires HTTPS; filtering the parsed host works with either scheme.
+
+### HTTP 500 alert configuration and test
+
+`infra/app-alerts.tf` defines `azurerm_monitor_scheduled_query_rules_alert_v2.app_http_500`:
+
+| Setting | Value |
+|---|---|
+| Rule name | `alert-alz-app-http-500` |
+| Display name | `Monitoring demo returned HTTP 500` |
+| Scope | Existing Log Analytics workspace |
+| Query filters | Existing Application Insights resource ID, service name, Web App hostname, and `ResultCode == "500"` |
+| Evaluation / lookback | Every 5 minutes / last 10 minutes |
+| Condition | Matching request row count greater than 0 |
+| Severity | 2 / Warning |
+| Notification | Existing `ag-alz-platform-lab` email action group |
+| Recovery | `auto_mitigation_enabled = true` |
+
+The query returns request rows; Azure applies the evaluation window. It does not count exception records or aggregate all HTTP 5xx statuses. A single HTTP 500 is deliberately sufficient for this lab; production thresholds should reflect traffic volume and acceptable failure rates.
+
+Test procedure:
+
+1. Apply the rule through the Terraform workflow.
+2. Visit `/error` once and confirm HTTP 500.
+3. Allow for ingestion and the next five-minute evaluation.
+4. Open **Monitor > Alerts** and find `Monitoring demo returned HTTP 500`.
+5. Confirm the notification in the configured email inbox.
+6. Stop generating errors and wait for stateful automatic resolution. Successful requests to `/` do not cancel earlier errors that are still inside the lookback window.
+
+The test request was recorded at **07:53:54 Bucharest time on December 14, 2026**. Azure reported **Fired at 07:55:48**, and email delivery was confirmed. Automatic resolution of this specific HTTP 500 test has not yet been confirmed; the setting is enabled, but recovery requires the condition to remain clear across subsequent evaluations.
+
+### Troubleshooting encountered in the lab
+
+- **F1 quota block:** before source deployment, the Web App entered `QuotaExceeded` and the publishing endpoint returned HTTP 403. The plan's `WPStopRequests` counter exceeded its reported limit of 15. An explicit Gunicorn startup command was cleared through Terraform before retrying. The next morning the app was `Running` with `usageState = Normal` and the counter at 0. The root cause of the repeated stops was not confirmed; recovery after quota reset does not prove that the startup change caused it. No paid plan upgrade was required for the successful test.
+- **Plan identity authorization:** Terraform refresh failed on `Microsoft.Web/sites/config/list/action`. Assigning the supplemental configuration-reader role to the plan identity at the single Web App scope resolved that authorization failure.
+- **Abandoned state lock:** a GitHub run cancelled during planning left the remote state locked. After confirming that no Terraform operation remained active, the matching lock was released with `terraform force-unlock`, and planning was retried. Never bypass locking or release a lock still owned by an active operation.
+
 ## Portal verification
 
 | Component | Portal location |
@@ -495,6 +612,9 @@ This procedure avoids treating planned lab shutdowns as incidents. Disabling the
 | AMA extension | VM > Settings > Extensions + applications |
 | Syslog and performance rule | Azure Monitor > Data Collection Rules |
 | VM dashboard | Azure portal > Dashboard > Azure Landing Zone Lab |
+| App Service hosting | App Services > app-alz-demo-dc01; its App Service Plan is asp-alz-demo-lab |
+| Application settings | Web App > Settings > Environment variables |
+| F1 usage quotas | Web App > Quotas; internal counters can also be read through the plan usages API |
 | Application telemetry | Application Insights > Performance / Failures, or workspace > Logs |
 | Identity export | Entra ID > Monitoring & health > Diagnostic settings |
 | Alerts | Azure Monitor > Alerts; Alert rules for configuration |
@@ -535,15 +655,17 @@ Together these components are approximately EUR 38 per 730-hour month before tel
 
 The workspace has 30-day retention and a configured daily quota of 0.1 GB. A daily cap is not a precise spending limit and can interrupt collection when reached.
 
+The App Service Plan uses Free F1 shared compute with usage quotas and no production availability commitment. Application Insights ingestion, Log Analytics, alert evaluation, and other lab resources can still incur charges. A running Web App does not need the monitoring VM to be running. Review costs before changing the plan SKU; paid plan capacity can remain billable even when an app is stopped.
+
 To pause VM compute charges, follow the [planned shutdown procedure](#planned-lab-shutdown-and-startup), use **Stop** in the Azure portal, and verify **Stopped (deallocated)**. Guest shutdown alone is insufficient. The disk and public IP remain billable. The lab retains them for future VM monitoring exercises. No guest log collection occurs while the VM is deallocated. Log alert rules can incur evaluation charges independently of VM runtime; disabling the Heartbeat rule does not disable other rules.
 
 Manage Terraform-owned resources through Terraform. Review a new plan before removing resources. Bootstrap storage, Entra federation, manual role assignments, and the tenant diagnostic setting have separate lifecycles; do not delete the remote state storage while it is still needed to manage the lab. Preserve unrelated diagnostic settings and resources from other labs.
 
 ## Further exercises
 
-- Add application alert rules and an application incident runbook.
+- Confirm automatic recovery of the HTTP 500 alert and write an application incident runbook.
 - Extend VM monitoring with production availability checks and maintenance notification handling.
-- Publish the local application to an Azure hosting service.
+- Add application dashboard charts and evaluate production-oriented error-rate thresholds.
 - Revisit custom policies, multiple assignments, and initiatives.
 - Explore additional landing zone architecture patterns as separate changes.
 
@@ -562,3 +684,7 @@ Manage Terraform-owned resources through Terraform. Review a new plan before rem
 - [Azure Monitor guest metric and legacy counter reference](https://learn.microsoft.com/en-us/azure/azure-monitor/vm/metrics-guest-reference)
 - [Pin log query charts to dashboards](https://learn.microsoft.com/en-us/azure/azure-monitor/visualize/tutorial-logs-dashboards)
 - [Stateful alert resolution](https://learn.microsoft.com/en-us/azure/azure-monitor/alerts/alerts-overview#stateful-alerts)
+- [Configure Python on App Service](https://learn.microsoft.com/en-us/azure/app-service/configure-language-python)
+- [Deploy ZIP packages to App Service](https://learn.microsoft.com/en-us/azure/app-service/deploy-zip)
+- [Troubleshoot a stopped Web App and quota limits](https://learn.microsoft.com/en-us/troubleshoot/azure/app-service/error-403-web-app-stopped-message)
+- [App Service configuration permissions](https://learn.microsoft.com/azure/role-based-access-control/permissions/web-and-mobile)
