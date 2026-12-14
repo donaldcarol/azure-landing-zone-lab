@@ -593,7 +593,7 @@ Test procedure:
 5. Confirm the notification in the configured email inbox.
 6. Stop generating errors and wait for stateful automatic resolution. Successful requests to `/` do not cancel earlier errors that are still inside the lookback window.
 
-The test request was recorded at **07:53:54 Bucharest time on December 14, 2026**. Azure reported **Fired at 07:55:48**, and email delivery was confirmed. Automatic resolution of this specific HTTP 500 test has not yet been confirmed; the setting is enabled, but recovery requires the condition to remain clear across subsequent evaluations.
+The test request was recorded at **07:53:54 Bucharest time on December 14, 2026**. Azure reported **Fired at 07:55:48**, and email delivery was confirmed. Automatic resolution was subsequently confirmed by the recovery email: the alert transitioned to Resolved after the condition cleared. Both failure and recovery notifications were verified for this HTTP 500 test.
 
 ### Troubleshooting encountered in the lab
 
@@ -663,7 +663,7 @@ Manage Terraform-owned resources through Terraform. Review a new plan before rem
 
 ## Further exercises
 
-- Confirm automatic recovery of the HTTP 500 alert and write an application incident runbook.
+- Write an application incident runbook using the verified HTTP 500 failure and recovery test.
 - Extend VM monitoring with production availability checks and maintenance notification handling.
 - Add application dashboard charts and evaluate production-oriented error-rate thresholds.
 - Revisit custom policies, multiple assignments, and initiatives.
